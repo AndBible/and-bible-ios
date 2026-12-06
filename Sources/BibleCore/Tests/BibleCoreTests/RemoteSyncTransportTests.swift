@@ -92,6 +92,68 @@ final class RemoteSyncTransportTests: XCTestCase {
     }
 
     /**
+     Verifies a host-only Nextcloud connection succeeds when folder properties are unavailable.
+
+     Nextcloud returns file-only properties as empty elements in a failed propstat on collections.
+     The connection must retain successful folder metadata rather than rejecting that response.
+     */
+    func testWebDAVConnectionAcceptsUnavailableCollectionProperties() async throws {
+        let rootPath = "/remote.php/dav/files/alice"
+        MockURLProtocol.requestHandler = { request in
+            XCTAssertEqual(request.httpMethod, "PROPFIND")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Depth"), "0")
+            XCTAssertEqual(request.url?.absoluteString, "https://nextcloud.example.com\(rootPath)")
+            XCTAssertEqual(
+                request.value(forHTTPHeaderField: "Authorization"),
+                "Basic \(Data("alice:secret".utf8).base64EncodedString())"
+            )
+            let response = HTTPURLResponse(
+                url: try XCTUnwrap(request.url),
+                statusCode: 207,
+                httpVersion: nil,
+                headerFields: nil
+            )!
+            let xml = """
+            <d:multistatus xmlns:d="DAV:">
+              <d:response>
+                <d:href>\(rootPath)/</d:href>
+                <d:propstat>
+                  <d:prop>
+                    <d:displayname>alice</d:displayname>
+                    <d:resourcetype><d:collection /></d:resourcetype>
+                  </d:prop>
+                  <d:status>HTTP/1.1 200 OK</d:status>
+                </d:propstat>
+                <d:propstat>
+                  <d:prop><d:getcontentlength /><d:getcontenttype /></d:prop>
+                  <d:status>HTTP/1.1 404 Not Found</d:status>
+                </d:propstat>
+              </d:response>
+            </d:multistatus>
+            """
+            return (response, Data(xml.utf8))
+        }
+        let configuration = WebDAVSyncConfiguration(
+            serverURL: "https://nextcloud.example.com",
+            username: "alice",
+            folderPath: nil
+        )
+        let client = try configuration.makeWebDAVClient(
+            password: "secret",
+            session: makeMockedURLSession()
+        )
+
+        let files = try await client.testConnection()
+
+        XCTAssertEqual(files.count, 1)
+        XCTAssertEqual(files.first?.path, "\(rootPath)/")
+        XCTAssertEqual(files.first?.displayName, "alice")
+        XCTAssertEqual(files.first?.isDirectory, true)
+        XCTAssertNil(files.first?.contentLength)
+        XCTAssertNil(files.first?.contentType)
+    }
+
+    /**
      Verifies bounded WebDAV download writes exact response bytes directly to a local file.
 
      The result count and file bytes prove the archive path uses the streaming API rather than the
@@ -276,6 +338,59 @@ final class RemoteSyncTransportTests: XCTestCase {
         """
         XCTAssertThrowsError(try WebDAVMultiStatusParser.parse(data: Data(spoofed.utf8))) { error in
             XCTAssertEqual(error as? WebDAVClientError, .invalidMultiStatusXML)
+        }
+    }
+
+    /**
+     Verifies invalid typed properties are ignored only in failed propstats, regardless of order.
+
+     Successful groups still reject empty, malformed, negative, and overflowing sizes or dates.
+     Missing status remains a structural error rather than implicitly accepting failed metadata.
+     */
+    func testWebDAVMultiStatusParserValidatesPropertiesAfterPropstatStatus() throws {
+        let properties = [
+            "<d:getcontentlength />",
+            "<d:getcontentlength>not-a-number</d:getcontentlength>",
+            "<d:getcontentlength>-1</d:getcontentlength>",
+            "<d:getcontentlength>9223372036854775808</d:getcontentlength>",
+            "<oc:size />",
+            "<oc:size>invalid</oc:size>",
+            "<d:getlastmodified />",
+            "<d:getlastmodified>invalid</d:getlastmodified>",
+        ]
+        for property in properties {
+            for statusFirst in [false, true] {
+                for status in ["HTTP/1.1 404 Not Found", "HTTP/1.1 200 OK", ""] {
+                    let statusXML = status.isEmpty ? "" : "<d:status>\(status)</d:status>"
+                    let propXML = "<d:prop>\(property)</d:prop>"
+                    let xml = """
+                    <d:multistatus xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns">
+                      <d:response>
+                        <d:href>/remote.php/dav/files/alice/sync/file.gz</d:href>
+                        <d:propstat>
+                          \(statusFirst ? statusXML + propXML : propXML + statusXML)
+                        </d:propstat>
+                        <d:propstat>
+                          <d:prop><d:displayname>file.gz</d:displayname><oc:size>17</oc:size></d:prop>
+                          <d:status>HTTP/1.1 200 OK</d:status>
+                        </d:propstat>
+                      </d:response>
+                    </d:multistatus>
+                    """
+                    if status == "HTTP/1.1 404 Not Found" {
+                        let files = try WebDAVMultiStatusParser.parse(data: Data(xml.utf8))
+                        XCTAssertEqual(files.map(\.displayName), ["file.gz"])
+                        XCTAssertEqual(files.map(\.contentLength), [17])
+                        XCTAssertNil(files.first?.lastModified)
+                    } else {
+                        XCTAssertThrowsError(
+                            try WebDAVMultiStatusParser.parse(data: Data(xml.utf8))
+                        ) { error in
+                            XCTAssertEqual(error as? WebDAVClientError, .invalidMultiStatusXML)
+                        }
+                    }
+                }
+            }
         }
     }
 
