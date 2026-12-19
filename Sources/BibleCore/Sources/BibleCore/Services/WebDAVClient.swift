@@ -1168,6 +1168,7 @@ private final class MultiStatusXMLDelegate: NSObject, XMLParserDelegate {
     private struct PropstatAccumulator {
         var properties = PropertyAccumulator()
         var statusCode: Int?
+        var hasInvalidProperties = false
     }
 
     private struct ResponseAccumulator {
@@ -1354,6 +1355,10 @@ private final class MultiStatusXMLDelegate: NSObject, XMLParserDelegate {
                 return
             }
             if (200..<300).contains(statusCode) {
+                guard !propstat.hasInvalidProperties else {
+                    rejectStructure(parser)
+                    return
+                }
                 currentResponse?.properties.merge(propstat.properties)
                 currentResponse?.sawSuccessfulPropstat = true
             }
@@ -1409,17 +1414,19 @@ private final class MultiStatusXMLDelegate: NSObject, XMLParserDelegate {
         case .displayName:
             currentPropstat?.properties.displayName = value
         case .contentLength, .ownCloudSize:
-            guard let length = Int64(value), length >= 0 else {
-                throw WebDAVClientError.invalidMultiStatusXML
+            if let length = Int64(value), length >= 0 {
+                currentPropstat?.properties.contentLength = length
+            } else {
+                currentPropstat?.hasInvalidProperties = true
             }
-            currentPropstat?.properties.contentLength = length
         case .contentType:
             currentPropstat?.properties.contentType = value.isEmpty ? nil : value
         case .lastModified:
-            guard let date = Self.rfc1123Formatter.date(from: value) else {
-                throw WebDAVClientError.invalidMultiStatusXML
+            if let date = Self.rfc1123Formatter.date(from: value) {
+                currentPropstat?.properties.lastModified = date
+            } else {
+                currentPropstat?.hasInvalidProperties = true
             }
-            currentPropstat?.properties.lastModified = date
         }
         textTarget = nil
         textBuffer = ""
